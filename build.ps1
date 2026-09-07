@@ -1,10 +1,11 @@
 # build.ps1 - Builds NTFS_EFI, EC, and ntfs_probe with MSVC (without EDK2 BaseTools).
-# Outputs: bin\ntfs.efi, bin\EC.efi, bin\ntfs_probe.efi
+# Outputs: bin\x64\{ntfs,EC,ntfs_probe}.efi and bin\arm64\{ntfs,EC,ntfs_probe}.efi
 # The release archive is produced separately by pack-data.sh (data\NTFS_EFI.7z).
 #
-#   .\build.ps1            # production build
-#   .\build.ps1 -Diag      # diagnostic NTFS refusal codes (NTFS_DIAG_STATUS=1)
-#   .\build.ps1 -SelfTest  # compile the EC scripted test path (EC_SELFTEST=1)
+#   .\build.ps1                    # every tool, every architecture
+#   .\build.ps1 -Platform x64      # one architecture only
+#   .\build.ps1 -Diag              # diagnostic NTFS refusal codes (NTFS_DIAG_STATUS=1)
+#   .\build.ps1 -SelfTest          # compile the EC scripted test path (EC_SELFTEST=1)
 #
 # -Diag is intended only for identifying which NTFS restriction rejected an
 # operation. Each NTFS_REFUSE site returns a distinct status instead of the
@@ -16,85 +17,184 @@
 # in the image. Without this switch, the translation unit compiles to nothing;
 # the production image contains neither the test code nor the activation-flag
 # check.
-param([switch]$Diag, [switch]$SelfTest)
+#
+# Architectures are built from the same sources - nothing in the three tools is
+# processor specific. What differs is the EDK II libraries they link: lib\x64
+# ships prebuilt, lib\arm64 is produced by lib\build-arm64-libs.ps1, which this
+# script runs on demand.
+param(
+    [switch]$Diag,
+    [switch]$SelfTest,
+    [ValidateSet('x64', 'arm64')]
+    [string[]]$Platform = @('x64', 'arm64')
+)
 $ErrorActionPreference = "Stop"
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host " Building NTFS_EFI Release Artifacts (Pure C / MSVC)" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
-# 1. Locate the newest Visual Studio/MSBuild installation through vswhere.
-$vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+$config  = "Release"
+$binDir  = Join-Path $PSScriptRoot "bin"
+$libDir  = Join-Path $PSScriptRoot "lib"
+
+# Every tool, and where each project leaves its image.
+$targets = @(
+    @{ Name = 'ntfs.efi';       Project = 'src\ntfs.vcxproj' }
+    @{ Name = 'EC.efi';         Project = 'ec\EC.vcxproj' }
+    @{ Name = 'ntfs_probe.efi'; Project = 'probe\ntfs_probe.vcxproj' }
+)
+
+# ============================================================================
+# 1. Locate MSBuild and prove the requested architectures can actually be built
+#
+# Select on evidence, not on a version number: an installation is only usable
+# if the compiler for the target architecture is really on disk. vswhere
+# -products * also reports installations that ship no C++ compiler at all.
+# ============================================================================
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path $vswhere)) {
     Write-Error "vswhere.exe was not found. Install Visual Studio with the MSBuild component."
 }
 
-$msBuildPath = & $vswhere -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe
+# MSVC names the ARM64 cross compiler directory 'arm64' and the x64 one 'x64'.
+$compilerDir = @{ 'x64' = 'x64'; 'arm64' = 'arm64' }
+
+$msBuildPath = $null
+$toolsetPath = $null
+$instances = & $vswhere -all -products * -prerelease -format json | ConvertFrom-Json
+foreach ($instance in ($instances | Sort-Object { [version]$_.installationVersion } -Descending)) {
+    $candidateMsBuild = Join-Path $instance.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+    if (-not (Test-Path -LiteralPath $candidateMsBuild)) { continue }
+
+    $msvcRoot = Join-Path $instance.installationPath "VC\Tools\MSVC"
+    if (-not (Test-Path -LiteralPath $msvcRoot)) { continue }
+
+    $candidateToolset = Get-ChildItem -LiteralPath $msvcRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Name } -Descending |
+        Where-Object {
+            $bin = Join-Path $_.FullName "bin\Hostx64"
+            foreach ($p in $Platform) {
+                if (-not (Test-Path -LiteralPath (Join-Path $bin "$($compilerDir[$p])\cl.exe"))) { return $false }
+            }
+            return $true
+        } | Select-Object -First 1
+
+    if ($candidateToolset) {
+        $msBuildPath = $candidateMsBuild
+        $toolsetPath = $candidateToolset.FullName
+        break
+    }
+}
+
 if (-not $msBuildPath) {
-    Write-Error "MSBuild.exe was not found in any Visual Studio installation."
+    Write-Error ("No Visual Studio installation provides cl.exe for: " + ($Platform -join ', ') +
+                 ". Install the matching 'MSVC ... build tools' component (ARM64 is a separate one).")
 }
 
 Write-Host "[build] MSBuild : $msBuildPath" -ForegroundColor Green
+Write-Host "[build] MSVC    : $toolsetPath" -ForegroundColor Green
+Write-Host "[build] Targets : $($Platform -join ', ')" -ForegroundColor Green
 
-# 2. Build configuration.
-$config = "Release"
-$platform = "x64"
+# ============================================================================
+# 2. Make sure the EDK II libraries for each architecture are present
+# ============================================================================
+# Union of what the three projects link. Missing one of these is a link error
+# thousands of lines later, so say it here instead.
+$requiredLibs = @(
+    'BaseDebugPrintErrorLevelLib', 'BaseLib', 'BasePrintLib', 'BaseSynchronizationLib',
+    'GlueLib', 'IntrinsicLib', 'UefiApplicationEntryPoint', 'UefiBootServicesTableLib',
+    'UefiDebugLibConOut', 'UefiDevicePathLibDevicePathProtocol', 'UefiFileHandleLib',
+    'UefiHiiLib', 'UefiHiiServicesLib', 'UefiLib', 'UefiMemoryAllocationLib',
+    'UefiMemoryLib', 'UefiRuntimeServicesTableLib', 'UefiShellLib', 'UefiSortLib'
+)
 
-# Prepare the output directory.
-$binDir = Join-Path $PSScriptRoot "bin"
-if (-not (Test-Path $binDir)) {
-    New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+foreach ($p in $Platform) {
+    $platformLibDir = Join-Path $libDir $p
+    $missing = @($requiredLibs | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $platformLibDir "$_.lib"))
+    })
+
+    if ($missing.Count -eq 0) { continue }
+
+    if ($p -eq 'arm64') {
+        # These are generated, not shipped - build them rather than fail.
+        Write-Host "[build] lib\arm64 is incomplete; building the ARM64 EDK II libraries" -ForegroundColor Yellow
+        & (Join-Path $libDir 'build-arm64-libs.ps1')
+        if ($LASTEXITCODE -ne 0) { Write-Error "Building the ARM64 EDK II libraries failed." }
+
+        $missing = @($requiredLibs | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path $platformLibDir "$_.lib"))
+        })
+    }
+
+    if ($missing.Count -gt 0) {
+        Write-Error ("lib\$p is missing: " + (($missing | ForEach-Object { "$_.lib" }) -join ', '))
+    }
 }
 
-# 3. Build ntfs.efi.
-Write-Host "[build] Target  : ntfs.efi ($config|$platform)" -ForegroundColor Yellow
-$ntfsVcxproj = Join-Path $PSScriptRoot "src\ntfs.vcxproj"
-$diagArg = if ($Diag) { '/p:NtfsDiag=1' } else { '/p:NtfsDiag=0' }
-if ($Diag) { Write-Host "[build] WARNING : NTFS diagnostic refusal codes are enabled; this is not a production image." -ForegroundColor Yellow }
-& $msBuildPath $ntfsVcxproj /p:Configuration=$config /p:Platform=$platform $diagArg /t:Rebuild /m /nologo
-if ($LASTEXITCODE -ne 0) { Write-Error "ntfs.vcxproj failed with exit code $LASTEXITCODE." }
-
-# 4. Build EC.efi.
-Write-Host "[build] Target  : EC.efi ($config|$platform)" -ForegroundColor Yellow
-$ecVcxproj = Join-Path $PSScriptRoot "ec\EC.vcxproj"
+# ============================================================================
+# 3. Build
+# ============================================================================
+$diagArg     = if ($Diag)     { '/p:NtfsDiag=1' }  else { '/p:NtfsDiag=0' }
 $selfTestArg = if ($SelfTest) { '/p:EcSelfTest=1' } else { '/p:EcSelfTest=0' }
+if ($Diag)     { Write-Host "[build] WARNING : NTFS diagnostic refusal codes are enabled; this is not a production image." -ForegroundColor Yellow }
 if ($SelfTest) { Write-Host "[build] WARNING : the EC scripted self-test path is compiled into EC.efi." -ForegroundColor Yellow }
-& $msBuildPath $ecVcxproj /p:Configuration=$config /p:Platform=$platform $selfTestArg /t:Rebuild /m /nologo
-if ($LASTEXITCODE -ne 0) { Write-Error "EC.vcxproj failed with exit code $LASTEXITCODE." }
 
-# 5. Build ntfs_probe.efi.
-Write-Host "[build] Target  : ntfs_probe.efi ($config|$platform)" -ForegroundColor Yellow
-$probeVcxproj = Join-Path $PSScriptRoot "probe\ntfs_probe.vcxproj"
-& $msBuildPath $probeVcxproj /p:Configuration=$config /p:Platform=$platform /t:Rebuild /m /nologo
-if ($LASTEXITCODE -ne 0) { Write-Error "ntfs_probe.vcxproj failed with exit code $LASTEXITCODE." }
+$produced = [ordered]@{}
 
-# 6. Collect all three EFI images in bin\.
-$ntfsEfi = Join-Path $PSScriptRoot "bin\Release\ntfs.efi"
-$ecEfi   = Join-Path $PSScriptRoot "ec\x64\Release\EC.efi"
-$probeEfi= Join-Path $PSScriptRoot "bin\Release\ntfs_probe.efi"
+foreach ($p in $Platform) {
+    $outDir = Join-Path $binDir $p
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-if (Test-Path $ntfsEfi) { Copy-Item $ntfsEfi (Join-Path $binDir "ntfs.efi") -Force }
-if (Test-Path $ecEfi)   { Copy-Item $ecEfi (Join-Path $binDir "EC.efi") -Force }
-if (Test-Path $probeEfi){ Copy-Item $probeEfi (Join-Path $binDir "ntfs_probe.efi") -Force }
+    foreach ($target in $targets) {
+        Write-Host "[build] Target  : $($target.Name) ($config|$p)" -ForegroundColor Yellow
+        $project = Join-Path $PSScriptRoot $target.Project
 
-# 7. Verify that all expected outputs were produced.
-$binFiles = @(
-    (Join-Path $binDir "ntfs.efi"),
-    (Join-Path $binDir "EC.efi"),
-    (Join-Path $binDir "ntfs_probe.efi")
+        & $msBuildPath $project /p:Configuration=$config /p:Platform=$p `
+            $diagArg $selfTestArg /t:Rebuild /m /nologo /v:m
+        if ($LASTEXITCODE -ne 0) { Write-Error "$($target.Project) failed with exit code $LASTEXITCODE." }
+
+        # Every project writes into bin\<platform>\<config>\; the artifact
+        # belongs one level up, next to its siblings.
+        $staged = Join-Path $outDir "$config\$($target.Name)"
+        if (-not (Test-Path -LiteralPath $staged)) {
+            Write-Error "$($target.Name) was not produced at $staged."
+        }
+        $final = Join-Path $outDir $target.Name
+        Copy-Item -LiteralPath $staged -Destination $final -Force
+        $produced["$p/$($target.Name)"] = $final
+    }
+}
+
+# ============================================================================
+# 4. Remove intermediates, including anything left by the pre-split layout
+# ============================================================================
+$scratch = @(
+    (Join-Path $PSScriptRoot 'build')
+    (Join-Path $PSScriptRoot 'bin\Release')      # single-architecture layout
+    (Join-Path $PSScriptRoot 'ec\x64')           # EC's old per-project output
+    (Join-Path $PSScriptRoot 'ec\build')
+    (Join-Path $PSScriptRoot '.vs')
 )
-$missing = $binFiles | Where-Object { -not (Test-Path $_) }
-if ($missing) { Write-Error "Missing build outputs: $($missing -join ', ')" }
+foreach ($p in $Platform) { $scratch += (Join-Path $binDir "$p\$config") }
 
-# 8. Remove intermediate build directories.
-if (Test-Path (Join-Path $PSScriptRoot "build")) { Remove-Item (Join-Path $PSScriptRoot "build") -Recurse -Force -ErrorAction SilentlyContinue }
-if (Test-Path (Join-Path $PSScriptRoot "bin\Release")) { Remove-Item (Join-Path $PSScriptRoot "bin\Release") -Recurse -Force -ErrorAction SilentlyContinue }
-if (Test-Path (Join-Path $PSScriptRoot "ec\x64")) { Remove-Item (Join-Path $PSScriptRoot "ec\x64") -Recurse -Force -ErrorAction SilentlyContinue }
-if (Test-Path (Join-Path $PSScriptRoot "ec\build")) { Remove-Item (Join-Path $PSScriptRoot "ec\build") -Recurse -Force -ErrorAction SilentlyContinue }
+foreach ($path in $scratch) {
+    if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
+# ============================================================================
+# 5. Report
+# ============================================================================
 Write-Host ""
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host " Build completed successfully." -ForegroundColor Green
-Write-Host " Outputs        : bin\ntfs.efi, bin\EC.efi, bin\ntfs_probe.efi" -ForegroundColor White
+foreach ($key in $produced.Keys) {
+    $item = Get-Item -LiteralPath $produced[$key]
+    $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.Substring(0, 16)
+    Write-Host ("  {0,-24} {1,8:N0} B  sha256:{2}..." -f $key, $item.Length, $hash) -ForegroundColor White
+}
 Write-Host " Release archive: ./pack-data.sh  ->  data\NTFS_EFI.7z" -ForegroundColor White
 Write-Host "========================================================" -ForegroundColor Cyan

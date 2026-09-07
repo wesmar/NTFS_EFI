@@ -85,10 +85,14 @@ NtfsEfiOpenVolume (
     RootHandle = NtfsEfiCreateHandle (Vcb, NTFS_FILE_ROOT);
     if (RootHandle == NULL) return EFI_OUT_OF_RESOURCES;
 
-    /* Ensure the root handle has a proper display name */
-    RootHandle->FileName[0]  = L'\\';
-    RootHandle->FileName[1]  = L'\0';
-    RootHandle->FileNameChars = 1;
+    /*
+     * Per UEFI Specification (Section 13.5 EFI_FILE_INFO):
+     * "For a root directory, the name is an empty string."
+     * EDK2's FileHandleGetFileName relies on StrLen(FileInfo->FileName) == 0
+     * to recognize the root directory and terminate directory-tree traversal.
+     */
+    RootHandle->FileName[0]   = L'\0';
+    RootHandle->FileNameChars = 0;
     RootHandle->IsDirectory   = TRUE;
 
     *Root = &RootHandle->Protocol;

@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -9,6 +9,14 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <Keyword>Win32Proj</Keyword>
@@ -16,12 +24,12 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)'=='Release'">
     <PlatformToolset>v145</PlatformToolset>
     <EnableASAN>false</EnableASAN>
     <EnableFuzzer>false</EnableFuzzer>
   </PropertyGroup>
-  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)'=='Debug'">
     <PlatformToolset>v145</PlatformToolset>
     <EnableASAN>false</EnableASAN>
     <EnableFuzzer>false</EnableFuzzer>
@@ -32,12 +40,25 @@
          to nothing and main never calls it. build.ps1 -SelfTest sets it to 1. -->
     <EcSelfTest Condition="'$(EcSelfTest)'==''">0</EcSelfTest>
   </PropertyGroup>
-  <PropertyGroup Label="UserMacros">
-    <EDK_PATH>C:\Projekty\VisualUEFI\edk2</EDK_PATH>
+  <!-- EDK II names the processor binding directory after the architecture, not
+       after MSBuild's platform: X64 for x64, AArch64 for ARM64. -->
+  <PropertyGroup>
+    <EdkArchDir Condition="'$(Platform)'=='ARM64'">AArch64</EdkArchDir>
+    <EdkArchDir Condition="'$(EdkArchDir)'==''">X64</EdkArchDir>
   </PropertyGroup>
-  <PropertyGroup>    
-    <IncludePath>$(EDK_PATH)\MdePkg\Include;$(EDK_PATH)\MdePkg\Include\X64;$(EDK_PATH)\ShellPkg\Include;$(EDK_PATH)\CryptoPkg\Include;$(EDK_PATH)\UefiCpuPkg\Include</IncludePath>
-    <LibraryPath>$(ProjectDir)..\lib;$(SolutionDir)lib;$(LibraryPath)</LibraryPath>
+  <!-- Everything EC compiles against lives in this repository: the MdePkg
+       header subset under include\edk2 and the PCD/GUID declarations in
+       include\vshacks.h. No EDK II checkout is needed to build. -->
+  <!-- Reproducible across machines, not only across rebuilds in one place.
+       /Brepro on its own still folds the absolute input paths into the image,
+       so the same sources built under a different directory produced a
+       different binary. /pathmap needs /experimental:deterministic to apply. -->
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(ProjectDir)..'))</RepoRoot>
+  </PropertyGroup>
+  <PropertyGroup>
+    <IncludePath>$(ProjectDir);$(ProjectDir)..\include;$(ProjectDir)..\include\edk2;$(ProjectDir)..\include\edk2\$(EdkArchDir);$(IncludePath)</IncludePath>
+    <LibraryPath>$(ProjectDir)..\lib\$(Platform);$(LibraryPath)</LibraryPath>
   </PropertyGroup>
   <PropertyGroup Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
@@ -47,17 +68,11 @@
     <CharacterSet>Unicode</CharacterSet>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
-  <ItemGroup>
-    <BuildMacro Include="EDK_PATH">
-      <Value>$(EDK_PATH)</Value>
-      <EnvironmentVariable>true</EnvironmentVariable>
-    </BuildMacro>
-  </ItemGroup>
   <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.props" />
   <PropertyGroup>
     <GenerateManifest />
-    <IntDir>$(SolutionDir)$(Platform)\$(Configuration)\obj\$(TargetName)\</IntDir>
-    <OutDir>$(SolutionDir)$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)..\build\obj\$(TargetName)\$(Platform)\$(Configuration)\</IntDir>
+    <OutDir>$(ProjectDir)..\bin\$(Platform)\$(Configuration)\</OutDir>
     <TargetExt>.efi</TargetExt>
     <TargetName>EC</TargetName>
   </PropertyGroup>
@@ -76,14 +91,14 @@
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <ControlFlowGuard>false</ControlFlowGuard>
       <FunctionLevelLinking>true</FunctionLevelLinking>
-      <ForcedIncludeFiles>C:\Projekty\VisualUEFI\EDK-II\BaseLib\vshacks.h</ForcedIncludeFiles>
+      <ForcedIncludeFiles>$(ProjectDir)..\include\vshacks.h</ForcedIncludeFiles>
       <CallingConvention />
       <TreatWChar_tAsBuiltInType />
       <StringPooling>true</StringPooling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <DebugInformationFormat>None</DebugInformationFormat>
       <ForceConformanceInForLoopScope />
-      <AdditionalOptions>/Gs32768 /Brepro %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/Gs32768 /Brepro /experimental:deterministic /pathmap:$(RepoRoot)=Z:\NTFS_EFI %(AdditionalOptions)</AdditionalOptions>
       <ErrorReporting />
       <FloatingPointModel />
     </ClCompile>
@@ -95,8 +110,15 @@
       <EntryPointSymbol>_ModuleEntryPoint</EntryPointSymbol>
       <OptimizeReferences>true</OptimizeReferences>
       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
-      <RandomizedBaseAddress>false</RandomizedBaseAddress>
-      <DataExecutionPrevention>false</DataExecutionPrevention>
+      <!-- An ARM64 image must stay relocatable, so the linker rejects
+           /DYNAMICBASE:NO outright - and it rejects plain /DYNAMICBASE just as
+           hard against an EFI subsystem. The switch has to be absent entirely,
+           which is what an empty element does; x64 keeps what it always had.
+           Neither flag means anything to firmware loading the image. -->
+      <RandomizedBaseAddress Condition="'$(Platform)'=='x64'">false</RandomizedBaseAddress>
+      <RandomizedBaseAddress Condition="'$(Platform)'!='x64'" />
+      <DataExecutionPrevention Condition="'$(Platform)'=='x64'">false</DataExecutionPrevention>
+      <DataExecutionPrevention Condition="'$(Platform)'!='x64'" />
       <ManifestFile />
       <AllowIsolation />
       <EnableUAC />

@@ -72,6 +72,10 @@ function Find-MdeIncludeRoot {
 }
 
 $requiredHeaders = @(
+    # One processor binding per architecture the tools are built for. Leaving
+    # either out makes -Prune delete it and the next build for that target fails
+    # on a missing ProcessorBind.h.
+    'AArch64\ProcessorBind.h'
     'Base.h'
     'Guid\FileInfo.h'
     'Guid\FileSystemInfo.h'
@@ -97,6 +101,7 @@ $requiredHeaders = @(
     'IndustryStandard\Bluetooth.h'
     'Library\BaseLib.h'
     'Library\BaseMemoryLib.h'
+    'Library\DevicePathLib.h'
     'Library\MemoryAllocationLib.h'
     'Library\PrintLib.h'
     'Library\UefiBootServicesTableLib.h'
@@ -116,6 +121,7 @@ $requiredHeaders = @(
     'Protocol\HiiFont.h'
     'Protocol\HiiImage.h'
     'Protocol\LoadedImage.h'
+    'Protocol\Shell.h'
     'Protocol\SimpleFileSystem.h'
     'Protocol\SimpleTextIn.h'
     'Protocol\SimpleTextInEx.h'

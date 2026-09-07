@@ -16,11 +16,18 @@
 #   \cs_dir\real_ref.txt    - a genuine Windows-written reference file
 #
 # Usage:  .\make-testvol.ps1
+#         .\make-testvol.ps1 -VhdPath C:\vm\ntfs-arm64-test\ntfs-data.vhd
+#
+# The fixtures are architecture-neutral, so the x64 and ARM64 QEMU runs build
+# their volumes from this one script rather than drifting apart.
+param(
+    [string]$VhdPath = 'C:\vm\ntfs-test\ntfs-data.vhd'
+)
 
 $ErrorActionPreference = 'Stop'
 
-$vmDir   = 'C:\vm\ntfs-test'
-$vhd     = "$vmDir\ntfs-data.vhd"
+$vhd     = $VhdPath
+$vmDir   = Split-Path $vhd -Parent
 $SizeMB  = 128
 
 $MarkerHello  = 'NTFS_EFI_TEST_MARKER_9f3ab21c'
@@ -153,7 +160,7 @@ foreach ($e in $csNames) {
         Set-Content -Path (Join-Path "$root\charset" $e.n) -Value $e.v -NoNewline -Encoding Ascii -ErrorAction Stop
         $csOk++
     } catch {
-        Log "charset: nie utworzono '$($e.v)' - $($_.Exception.Message)"
+        Log "charset: could not create '$($e.v)' - $($_.Exception.Message)"
     }
 }
 
@@ -168,7 +175,7 @@ Set-Content -Path $lower -Value 'a-ogonek' -NoNewline -Encoding Ascii
 Set-Content -Path $upper -Value 'A-OGONEK' -NoNewline -Encoding Ascii
 $pairEntries = (Get-ChildItem "$root\charset" -File | Where-Object { $_.Name -like 'kolacja_*' }).Count
 
-Log ("charset: {0}/{1} nazw utworzonych, para ogonek daje {2} wpis(y) (1 = zwijanie jak `$UpCase), plikow razem={3}" -f `
+Log ("charset: {0}/{1} names created, the ogonek pair yields {2} entry/entries (1 = folded as `$UpCase does), files total={3}" -f `
     $csOk, $csNames.Count, $pairEntries, (Get-ChildItem "$root\charset" -File).Count)
 
 Log ("root now contains: " + ((Get-ChildItem $root -Force | Select-Object -Expand Name) -join ', '))

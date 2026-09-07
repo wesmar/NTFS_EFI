@@ -121,6 +121,14 @@ NtfsEfiCreateHandle (
         }
     }
 
+    /* For the root directory, UEFI requires an empty string for FileName.
+     * NTFS on-disk record 5 has name "." which must not be exposed. */
+    if (MFTIndex == NTFS_FILE_ROOT) {
+        Handle->FileName[0]   = L'\0';
+        Handle->FileNameChars = 0;
+        Handle->IsDirectory   = TRUE;
+    }
+
     FreePool (Rec);
     return Handle;
 }
@@ -297,7 +305,7 @@ NtfsEfiParentOf (
     PFILENAME_ATTRIBUTE FnAttr;
     ULONGLONG           Parent = (ULONGLONG)-1LL;
 
-    if (MFTIndex == NTFS_FILE_ROOT) return NTFS_FILE_ROOT;
+    if (MFTIndex == NTFS_FILE_ROOT) return (ULONGLONG)-1LL;
 
     Rec = AllocatePool (Vcb->BytesPerFileRecord);
     if (Rec == NULL) return (ULONGLONG)-1LL;

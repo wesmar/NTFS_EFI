@@ -94,7 +94,7 @@ The last two rows are the point: a small UEFI driver has always been the cheapes
 Design constraints that shaped the code:
 
 - **No cache manager, no MCB, no FsRtl.** Run lists are decoded once into a flat array; attribute reads go straight to `EFI_DISK_IO_PROTOCOL`.
-- **No CRT, no C++, no exceptions.** Pure C11 against a small set of prebuilt EDK2 static libraries under `lib/`.
+- **No CRT, no C++, no exceptions.** Pure C11 against a small set of EDK2 static libraries under `lib\<arch>\`, built for x64 and ARM64 alike.
 - **Fail-closed on anything unrecognised.** A corrupt USA fixup or an unknown compression form rejects the operation instead of guessing.
 - **Every write ordered so a crash leaks, never dangles.** Clusters are allocated and data written before the MFT record starts pointing at them; on failure the allocation is released.
 
@@ -108,7 +108,7 @@ Design constraints that shaped the code:
 | `EC.efi` | UEFI application on GOP — dual-panel file manager with viewer, editor, recursive search, SHA-256 integrity tools and driver loader | `ec/EC.vcxproj` |
 | `ntfs_probe.efi` | UEFI application — self-loading functional test harness and tree-copy benchmark | `probe/ntfs_probe.vcxproj` |
 
-All three link only against the EDK2 static libraries shipped in `lib/`: `BaseLib`, `BasePrintLib`, `UefiApplicationEntryPoint`, `UefiBootServicesTableLib`, `UefiLib`, `UefiMemoryAllocationLib`, `UefiMemoryLib`, `UefiRuntimeServicesTableLib`. `src/ntfs_entry.c` supplies the `ProcessLibraryConstructorList` / `ProcessModuleEntryPointList` plumbing that the EDK2 AutoGen step would normally generate, which is what makes the plain-MSVC build possible.
+All three link only against the EDK2 static libraries shipped in `lib\<arch>\`, and every tool builds for both x64 and ARM64 from the same sources. `ntfs.efi` and `ntfs_probe.efi` need eight of them — `BaseLib`, `BasePrintLib`, `UefiApplicationEntryPoint`, `UefiBootServicesTableLib`, `UefiLib`, `UefiMemoryAllocationLib`, `UefiMemoryLib`, `UefiRuntimeServicesTableLib` — and `EC.efi` adds eleven more for the Shell, HII and sorting surfaces, nineteen in total. Neither OpenSSL nor `BaseCryptLib` is among them. `src/ntfs_entry.c` supplies the `ProcessLibraryConstructorList` / `ProcessModuleEntryPointList` plumbing that the EDK2 AutoGen step would normally generate, which is what makes the plain-MSVC build possible.
 
 ---
 
@@ -473,11 +473,20 @@ NTFS_EFI/
 ├── probe/
 │   └── ntfs_probe.c          # Self-loading harness: unit tests, tree copy, result report, shutdown
 │
-├── include/edk2/             # EDK2 public headers (MdePkg subset)
-├── lib/                      # Prebuilt EDK2 static libraries — the only external dependency
+├── include/
+│   ├── vshacks.h             # PCD and GUID declarations EDK2 AutoGen would emit
+│   ├── sync.ps1              # Refreshes and verifies the header subset below
+│   └── edk2/                 # EDK2 public headers (MdePkg subset)
+│       ├── X64/              #   x64 processor binding
+│       └── AArch64/          #   ARM64 processor binding
+├── lib/                      # EDK2 static libraries — the only external dependency
+│   ├── x64/                  #   19 prebuilt x64 libraries
+│   ├── arm64/                #   19 ARM64 libraries, built by the script below
+│   ├── src/AArch64/          #   the one AArch64 source EDK2 cannot supply usably
+│   └── build-arm64-libs.ps1  #   builds lib\arm64 from a VisualUEFI checkout
 ├── tests/                    # QEMU and Hyper-V scripts: VHD creation, staging, verification
-├── bin/                      # Build output: ntfs.efi, EC.efi, ntfs_probe.efi
-└── build.ps1                 # Finds MSBuild via vswhere, builds all three, packs the release
+├── bin/                      # Build output: bin\x64\ and bin\arm64\, three images each
+└── build.ps1                 # Finds MSBuild via vswhere, builds all three for both architectures
 ```
 
 The bulk of the code sits in four files: `ntfs_create.c` and `ntfs_delete.c` are the B+tree engine, `ntfs_file.c` carries the protocol surface and non-resident growth, and `ntfs_bitmap.c` holds the allocator that sets copy throughput.
@@ -640,12 +649,10 @@ flowchart LR
 ```
 
 ```powershell
-# quick cycle - QEMU / OVMF, 15-30 s
-.\build.ps1
-.\tests\make-testvol.ps1            # fresh 128 MB NTFS VHD
-.\tests\stage-system32.ps1          # copy a System32 subset to ESP\src
-.\tests\test-qemu.ps1 -SkipBuild -TimeoutSec 120
-.\tests\verify-copy.ps1             # chkdsk + SHA256
+# quick cycle - QEMU, both architectures, well under a minute each
+.\tests\test-qemu.ps1                    # build, boot, probe suite, chkdsk
+.\tests\test-qemu.ps1 -Platform arm64    # one architecture
+.\tests\test-qemu.ps1 -SkipBuild         # reuse bin\<arch>\
 
 # big cycle - Hyper-V Gen 2, ~4 min, ~7 GB
 .\tests\make-bigtest.ps1 -TargetGB 7 -MaxFiles 20000
@@ -655,6 +662,19 @@ flowchart LR
 # EC self-test - Hyper-V Gen 2, ~2 min, nothing interactive
 .\tests\hyperv-ectest.ps1
 ```
+
+`test-qemu.ps1` drives both architectures from one script and one set of fixtures, which is the point: a result that differs between x64 and ARM64 is then a real finding rather than a difference between two test scripts. It provisions everything it needs — a pristine 128 MB NTFS volume, an ESP, and a fresh firmware variable store per run — so no hand-made VM directory has to survive between sessions. Only the emulator, the firmware image and the machine type differ per architecture:
+
+| | x64 | ARM64 |
+|---|---|---|
+| Emulator | `qemu-system-x86_64w.exe` | `qemu-system-aarch64w.exe` |
+| Machine | `-M q35 -cpu max` | `-M virt -cpu cortex-a57` |
+| Firmware | `edk2-x86_64-code.fd` | `edk2-aarch64-code.fd` |
+| Variable store | `edk2-i386-vars.fd` | none is shipped; a 64 MiB empty bank is created |
+
+Each run ends by mounting the volume on the host and checking it: the NTFS dirty bit must be clear and `chkdsk` must find nothing. A driver that damages metadata usually still satisfies the serial-log checks, so that is the part which actually protects the on-disk format.
+
+Hyper-V remains the x64 path for the large and Windows-hosted cycles. ARM64 is tested under QEMU only, since a Hyper-V guest matches the host architecture.
 
 The EC self-test is a separate binary: `build.ps1 -SelfTest` defines `EC_SELFTEST`, which is the only thing that compiles `SelfTest.c` into anything at all. Even that build runs the checks only when `\_ECTEST.on` is present on the boot volume, writes its report to `\_ECTEST_RESULT.txt` and powers the machine off. The release binary carries neither the code nor the flag check, and the harness stages the test image outside `bin\` and rebuilds the release binary immediately, so a self-test image cannot end up on a rescue stick by accident.
 
@@ -822,17 +842,35 @@ Launching `EC.efi` directly, with no driver loaded, also works — it loads `ntf
 
 ## Building from Source
 
-No EDK2 tree, no Python, no BaseTools. Plain MSVC projects linking the prebuilt EDK2 static libraries in `lib/`.
+No EDK2 tree, no Python, no BaseTools. Plain MSVC projects linking the prebuilt EDK2 static libraries in `lib\<arch>\` against the header subset in `include\`.
 
-**Requirements:** Visual Studio 2022 or 2026 with the **Desktop development with C++** workload (MSVC `v145` toolset, 14.51+).
+**Requirements:** Visual Studio 2022 or 2026 with the **Desktop development with C++** workload (MSVC `v145` toolset, 14.51+). Building for ARM64 additionally needs the **MSVC ARM64 build tools** component, which supplies the `arm64` cross compiler and `armasm64`.
 
 ```powershell
 git clone https://github.com/wesmar/NTFS_EFI.git
 cd NTFS_EFI
-.\build.ps1
+.\build.ps1                 # x64 and ARM64
+.\build.ps1 -Platform x64   # one architecture
 ```
 
-`build.ps1` locates MSBuild through `vswhere.exe`, builds `src\ntfs.vcxproj`, `ec\EC.vcxproj` and `probe\ntfs_probe.vcxproj` in `Release|x64`, moves the binaries into `bin\`, and cleans the intermediates.
+`build.ps1` locates MSBuild through `vswhere.exe`, builds `src\ntfs.vcxproj`, `ec\EC.vcxproj` and `probe\ntfs_probe.vcxproj` for each requested architecture, moves the binaries into `bin\x64\` and `bin\arm64\`, and cleans the intermediates. It picks a toolset by evidence rather than by version number: an installation qualifies only when `cl.exe` for every requested target is really on disk.
+
+### The two architectures
+
+Nothing in the three tools is processor specific — there is no inline assembly, no MSR or port access, and no intrinsic that only exists on one side. What differs is only which set of EDK2 libraries gets linked:
+
+| | `lib\x64` | `lib\arm64` |
+|---|---|---|
+| Contents | 19 libraries, ~430 KB | 19 libraries, ~400 KB |
+| Rebuilding | needs NASM: the X64 assembly EDK2 ships is NASM source | `lib\build-arm64-libs.ps1`, no extra tool: every AArch64 source is C or `armasm64` |
+
+Both sets are committed and hold exactly the libraries the three tools link, and nothing else — neither OpenSSL nor `BaseCryptLib` is among them. Rebuilding either set is optional and needs an EDK2 checkout; building the tools does not.
+
+**The repository is self-contained.** Headers, libraries and the `vshacks.h` declarations all live here, so `git clone` plus MSBuild is the whole requirement — verified by renaming the EDK2 checkout out of the way and rebuilding both architectures to byte-identical images. `include\sync.ps1` refreshes that header subset from an EDK2 tree when one is available, and `-Check` verifies every file against it by hash.
+
+One AArch64 source is kept locally in `lib\src\AArch64`. EDK2 assembles its MSFT AArch64 files by running them through the C preprocessor first, and `SetJumpLongJump.asm` describes the saved register set with multi-line macros whose `;` separators become comments once collapsed onto one line. `armasm64` then assembles a `SetJump` that preserves four registers instead of fifteen, and exits 0 while doing it. The local copy has the macros expanded, one instruction per line. `build-arm64-libs.ps1` refuses to assemble any preprocessed file showing that pattern, so the failure cannot come back silently.
+
+Both architectures build reproducibly: `/Brepro` throughout, plus a cleared COFF timestamp on the `armasm64` objects, which have no `/Brepro` of their own. Rebuilding produces byte-identical libraries and images.
 
 All three build at `/W4 /WX` — warning-free, with warnings promoted to errors — and `/external:W3` keeps the vendored EDK2 headers from breaking that. `/GS-` and disabled exception handling stay as they are: freestanding UEFI has no runtime for stack cookies or C++ exceptions.
 
@@ -840,9 +878,11 @@ All three build at `/W4 /WX` — warning-free, with warnings promoted to errors 
 
 | Output | Description |
 |---|---|
-| `bin\ntfs.efi` | The NTFS driver |
-| `bin\EC.efi` | EFI Commander |
-| `bin\ntfs_probe.efi` | Test harness and tree-copy benchmark |
+| `bin\<arch>\ntfs.efi` | The NTFS driver |
+| `bin\<arch>\EC.efi` | EFI Commander |
+| `bin\<arch>\ntfs_probe.efi` | Test harness and tree-copy benchmark |
+
+where `<arch>` is `x64` or `arm64`.
 
 ### Diagnostic refusal codes
 

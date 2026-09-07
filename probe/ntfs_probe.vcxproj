@@ -9,6 +9,14 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>18.0</VCProjectVersion>
@@ -19,14 +27,14 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)'=='Debug'">
     <ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
     <UseDebugLibraries>false</UseDebugLibraries>
     <WholeProgramOptimization>false</WholeProgramOptimization>
   </PropertyGroup>
-  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)'=='Release'">
     <ConfigurationType>Application</ConfigurationType>
     <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
@@ -34,15 +42,28 @@
     <WholeProgramOptimization>false</WholeProgramOptimization>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <!-- EDK II names the processor binding directory after the architecture, not
+       after MSBuild's platform: X64 for x64, AArch64 for ARM64. -->
   <PropertyGroup>
-    <IncludePath>$(ProjectDir)..\src;$(ProjectDir)..\include\edk2;$(ProjectDir)..\include\edk2\X64;$(IncludePath)</IncludePath>
-    <LibraryPath>$(ProjectDir)..\lib;$(LibraryPath)</LibraryPath>
-    <OutDir>$(ProjectDir)..\bin\$(Configuration)\</OutDir>
-    <IntDir>$(ProjectDir)..\build\obj\$(ProjectName)\$(Configuration)\</IntDir>
+    <EdkArchDir Condition="'$(Platform)'=='ARM64'">AArch64</EdkArchDir>
+    <EdkArchDir Condition="'$(EdkArchDir)'==''">X64</EdkArchDir>
+  </PropertyGroup>
+  <!-- Reproducible across machines, not only across rebuilds in one place.
+       /Brepro on its own still folds the absolute input paths into the image,
+       so the same sources built under a different directory produced a
+       different binary. /pathmap needs /experimental:deterministic to apply. -->
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(ProjectDir)..'))</RepoRoot>
+  </PropertyGroup>
+  <PropertyGroup>
+    <IncludePath>$(ProjectDir)..\src;$(ProjectDir)..\include\edk2;$(ProjectDir)..\include\edk2\$(EdkArchDir);$(IncludePath)</IncludePath>
+    <LibraryPath>$(ProjectDir)..\lib\$(Platform);$(LibraryPath)</LibraryPath>
+    <OutDir>$(ProjectDir)..\bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)..\build\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
     <TargetExt>.efi</TargetExt>
     <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
@@ -57,7 +78,7 @@
       <PreprocessorDefinitions>UEFI_BUILD;EFI_DEBUG;_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <DisableSpecificWarnings>4100;4127;4152;4200;4201;4204;4214;4221;4244;4267;4459;%(DisableSpecificWarnings)</DisableSpecificWarnings>
-      <AdditionalOptions>/Gs32768 /Brepro %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/Gs32768 /Brepro /experimental:deterministic /pathmap:$(RepoRoot)=Z:\NTFS_EFI %(AdditionalOptions)</AdditionalOptions>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
     <Link>
@@ -67,14 +88,21 @@
       <EntryPointSymbol>ProcessModuleEntryPointList</EntryPointSymbol>
       <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
       <SectionAlignment>4096</SectionAlignment>
-      <RandomizedBaseAddress>false</RandomizedBaseAddress>
-      <DataExecutionPrevention>false</DataExecutionPrevention>
+      <!-- An ARM64 image must stay relocatable, so the linker rejects
+           /DYNAMICBASE:NO outright - and it rejects plain /DYNAMICBASE just as
+           hard against an EFI subsystem. The switch has to be absent entirely,
+           which is what an empty element does; x64 keeps what it always had.
+           Neither flag means anything to firmware loading the image. -->
+      <RandomizedBaseAddress Condition="'$(Platform)'=='x64'">false</RandomizedBaseAddress>
+      <RandomizedBaseAddress Condition="'$(Platform)'!='x64'" />
+      <DataExecutionPrevention Condition="'$(Platform)'=='x64'">false</DataExecutionPrevention>
+      <DataExecutionPrevention Condition="'$(Platform)'!='x64'" />
       <MergeSections>.rdata=.data</MergeSections>
       <AdditionalOptions>/Brepro /OPT:ICF=10 /IGNORE:4001 /IGNORE:4108 /IGNORE:4254 /IGNORE:4281 %(AdditionalOptions)</AdditionalOptions>
       <GenerateDebugInformation>false</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
@@ -90,7 +118,7 @@
       <PreprocessorDefinitions>UEFI_BUILD;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <DisableSpecificWarnings>4100;4127;4152;4200;4201;4204;4214;4221;4244;4267;4459;%(DisableSpecificWarnings)</DisableSpecificWarnings>
-      <AdditionalOptions>/Gs32768 /Brepro %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/Gs32768 /Brepro /experimental:deterministic /pathmap:$(RepoRoot)=Z:\NTFS_EFI %(AdditionalOptions)</AdditionalOptions>
       <DebugInformationFormat>None</DebugInformationFormat>
     </ClCompile>
     <Link>
@@ -99,8 +127,15 @@
       <SubSystem>EFI Application</SubSystem>
       <EntryPointSymbol>ProcessModuleEntryPointList</EntryPointSymbol>
       <SectionAlignment>4096</SectionAlignment>
-      <RandomizedBaseAddress>false</RandomizedBaseAddress>
-      <DataExecutionPrevention>false</DataExecutionPrevention>
+      <!-- An ARM64 image must stay relocatable, so the linker rejects
+           /DYNAMICBASE:NO outright - and it rejects plain /DYNAMICBASE just as
+           hard against an EFI subsystem. The switch has to be absent entirely,
+           which is what an empty element does; x64 keeps what it always had.
+           Neither flag means anything to firmware loading the image. -->
+      <RandomizedBaseAddress Condition="'$(Platform)'=='x64'">false</RandomizedBaseAddress>
+      <RandomizedBaseAddress Condition="'$(Platform)'!='x64'" />
+      <DataExecutionPrevention Condition="'$(Platform)'=='x64'">false</DataExecutionPrevention>
+      <DataExecutionPrevention Condition="'$(Platform)'!='x64'" />
       <MergeSections>.rdata=.data</MergeSections>
       <AdditionalOptions>/Brepro /OPT:ICF=10 /IGNORE:4001 /IGNORE:4108 /IGNORE:4254 /IGNORE:4281 %(AdditionalOptions)</AdditionalOptions>
       <GenerateDebugInformation>false</GenerateDebugInformation>
