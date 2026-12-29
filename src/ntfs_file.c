@@ -1534,7 +1534,10 @@ NtfsEfiGetPosition (
     )
 {
     PNTFS_EFI_FILE F = (PNTFS_EFI_FILE)This;
-    *Position = F->IsDirectory ? F->DirEnumEntry : F->Position;
+    if (F->IsDirectory) {
+        return EFI_UNSUPPORTED;
+    }
+    *Position = F->Position;
     return EFI_SUCCESS;
 }
 
@@ -1556,12 +1559,15 @@ NtfsEfiSetPosition (
          * exist and, worse, could miss entries added meanwhile. Rewinding is the
          * one point where a caller explicitly asks to start over, so it is the
          * right place to refresh. */
-        if (Position == 0 && F->DirCacheBuilt) {
+        if (Position != 0) {
+            return EFI_UNSUPPORTED;
+        }
+        if (F->DirCacheBuilt) {
             if (F->DirCache != NULL) { FreePool (F->DirCache); F->DirCache = NULL; }
             F->DirCacheCount = 0;
             F->DirCacheBuilt = FALSE;
         }
-        F->DirEnumEntry = (ULONG)(Position == 0 ? 0 : Position);
+        F->DirEnumEntry = 0;
     } else {
         F->Position = (Position == 0xFFFFFFFFFFFFFFFFULL)
                       ? F->FileSize : Position;
